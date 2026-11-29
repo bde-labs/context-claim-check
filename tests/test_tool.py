@@ -1,0 +1,264 @@
+import io
+import unittest
+from unittest.mock import patch
+from typing import List, Optional, Tuple
+
+from context_claim_check.claims import extract_claims, inline_claims
+from context_claim_check.cli import main
+from context_claim_check.match import found_with_alternate, is_found
+from context_claim_check.repo import RepoIndex, build_index, decode_lines
+from context_claim_check.rules import parse_gitignore, skip_reason
+
+CLEAN = 'samples/clean'
+DRIFT = 'samples/drift'
+INDEX = RepoIndex({'src/main.py', 'app/routes/api.py', 'docs/found.md', 'top'}, {'src', 'app', 'app/routes', 'docs', 'custom'})
+IGNORE = parse_gitignore(['ignored/'])
+
+
+def run_cli(args: List[str]) -> Tuple[int, str, str]:
+    out, err = io.StringIO(), io.StringIO()
+    status = main(args, out, err)
+    return status, out.getvalue(), err.getvalue()
+
+
+def claims(lines: List[str]) -> List[Tuple[int, str, Optional[str]]]:
+    return extract_claims(lines, INDEX)
+
+
+class CliTests(unittest.TestCase):
+    def test_clean(self) -> None:
+        self.assertEqual(run_cli([CLEAN]), (0, 'all 2 claims found\n', ''))
+
+    def test_drift(self) -> None:
+        self.assertEqual(run_cli([DRIFT]), (1, 'AGENTS.md:1: missing: docs/missing.md\nAGENTS.md:4: missing: docs/absent.md\ndocs/CLAUDE.md:1: missing: docs/other.md\nmissing claims: 3 of 8 checked\n', ''))
+
+    def assert_error(self, args: List[str]) -> None:
+        status, out, err = run_cli(args)
+        self.assertEqual((status, out), (2, ''))
+        self.assertTrue(err.startswith('error: '))
+        self.assertEqual(err.count('\n'), 1)
+
+    def test_no_arguments(self) -> None:
+        self.assert_error([])
+
+    def test_two_arguments(self) -> None:
+        self.assert_error([CLEAN, DRIFT])
+
+    def test_option(self) -> None:
+        self.assert_error(['-x'])
+
+    def test_missing_root(self) -> None:
+        self.assert_error(['samples/nonexistent'])
+
+    def test_file_root(self) -> None:
+        self.assert_error([CLEAN + '/AGENTS.md'])
+
+    def test_root_symlink_component(self) -> None:
+        for path in (CLEAN, 'samples'):
+            with self.subTest(path=path):
+                def is_link(candidate: str) -> bool:
+                    return candidate.endswith('/' + path)
+
+                with patch('context_claim_check.cli.os.path.islink', side_effect=is_link):
+                    with patch('context_claim_check.cli.os.walk') as walk:
+                        self.assert_error([CLEAN + '/'])
+                        walk.assert_not_called()
+
+    def test_no_context(self) -> None:
+        self.assertEqual(run_cli([CLEAN + '/src']), (0, 'no context files found\n', ''))
+
+    def test_read_error_empty_stdout(self) -> None:
+        with patch('context_claim_check.cli.read_lines', side_effect=OSError('bad')):
+            self.assert_error([CLEAN])
+
+    def test_escaped_control(self) -> None:
+        with patch('context_claim_check.cli.read_lines', return_value=['`src/\x1b.py`']):
+            self.assertEqual(run_cli([CLEAN]), (1, 'AGENTS.md:1: missing: src/\\x1b.py\nmissing claims: 1 of 1 checked\n', ''))
+
+
+class IndexReadingTests(unittest.TestCase):
+    def test_git_pruned(self) -> None:
+        dirs = ['.git', 'src']
+        index = build_index([('/repo', dirs, [])], '/repo')
+        self.assertEqual(dirs, ['src'])
+        self.assertNotIn('.git', index.folders)
+
+    def test_relative_paths(self) -> None:
+        index = build_index([('/repo/a', ['b'], ['c'])], '/repo')
+        self.assertEqual((index.folders, index.files), ({'a/b'}, {'a/c'}))
+
+    def test_crlf(self) -> None:
+        self.assertEqual(decode_lines(b'a\r\nb\r\n'), ['a', 'b'])
+
+    def test_bom(self) -> None:
+        self.assertEqual(decode_lines(b'\xef\xbb\xbfa'), ['a'])
+
+    def test_unicode_line_separator(self) -> None:
+        self.assertEqual(decode_lines('a\u2028b\nc'.encode()), ['a\u2028b', 'c'])
+
+    def test_invalid_utf8(self) -> None:
+        with self.assertRaises(UnicodeDecodeError):
+            decode_lines(b'\xff')
+
+
+class FenceInlineTests(unittest.TestCase):
+    def test_backtick_fence(self) -> None:
+        self.assertEqual(claims(['```', '`src/a.py`', '```']), [])
+
+    def test_tilde_fence(self) -> None:
+        self.assertEqual(claims(['~~~', '`src/a.py`', '~~~']), [])
+
+    def test_short_close(self) -> None:
+        self.assertEqual(claims(['````', '```', '`src/a.py`', '````']), [])
+
+    def test_unclosed(self) -> None:
+        self.assertEqual(claims(['```', '`src/a.py`']), [])
+
+    def test_diagram_in_fence(self) -> None:
+        self.assertEqual(claims(['```', '└── file.py', '```']), [(2, 'file.py', None)])
+
+    def test_found(self) -> None:
+        self.assertTrue(is_found(inline_claims('`src/main.py`', INDEX)[0], INDEX))
+
+    def test_missing(self) -> None:
+        self.assertFalse(is_found(inline_claims('`src/missing.py`', INDEX)[0], INDEX))
+
+    def test_line_suffix(self) -> None:
+        self.assertEqual(inline_claims('`src/main.py:12:3`', INDEX), ['src/main.py'])
+
+    def test_single_number_line_suffix(self) -> None:
+        self.assertEqual(inline_claims('`src/main.py:12`', INDEX), ['src/main.py'])
+
+    def test_dot_slash(self) -> None:
+        self.assertEqual(inline_claims('`././src/main.py`', INDEX), ['src/main.py'])
+
+    def test_folder_candidate(self) -> None:
+        self.assertEqual(inline_claims('`foo/bar/`', INDEX), ['foo/bar/'])
+
+    def test_extension_candidate(self) -> None:
+        self.assertEqual(inline_claims('`foo/bar.PY`', INDEX), ['foo/bar.PY'])
+
+    def test_prefix_candidate(self) -> None:
+        self.assertEqual(inline_claims('`tests/item`', INDEX), ['tests/item'])
+
+    def test_index_candidate(self) -> None:
+        self.assertEqual(inline_claims('`custom/item`', INDEX), ['custom/item'])
+
+    def test_space(self) -> None:
+        self.assertEqual(inline_claims('`src/a b.py`', INDEX), [])
+
+    def test_double_backtick(self) -> None:
+        self.assertEqual(inline_claims('``src/a.py``', INDEX), [])
+
+    def test_no_slash(self) -> None:
+        self.assertEqual(inline_claims('`main.py`', INDEX), [])
+
+    def test_duplicate(self) -> None:
+        self.assertEqual(inline_claims('`src/a.py` `src/a.py`', INDEX), ['src/a.py'])
+
+
+class DiagramTests(unittest.TestCase):
+    def test_found_and_missing(self) -> None:
+        values = claims(['├── docs/', '│   ├── found.md', '│   └── missing.md'])
+        self.assertTrue(is_found(values[1][1], INDEX))
+        self.assertFalse(is_found(values[2][1], INDEX))
+
+    def test_depth(self) -> None:
+        self.assertEqual(claims(['  └── app/', '      └── routes/', '          └── api.py'])[-1][1], 'app/routes/api.py')
+
+    def test_root_alternate(self) -> None:
+        value = claims(['label/', '└── docs/', '    └── found.md'])[-1]
+        self.assertEqual(value, (3, 'label/docs/found.md', 'docs/found.md'))
+        self.assertTrue(found_with_alternate(value[1], value[2], INDEX))
+        self.assertFalse(found_with_alternate('label/docs/missing.md', 'docs/missing.md', INDEX))
+
+    def test_missing_root_label_reported_by_cli(self) -> None:
+        with patch('context_claim_check.cli.read_lines', return_value=['label/', '└── absent.md']):
+            self.assertEqual(run_cli([CLEAN]), (1, 'AGENTS.md:2: missing: label/absent.md\nmissing claims: 1 of 1 checked\n', ''))
+
+    def test_repeated_trailing_slashes_skipped(self) -> None:
+        value = claims(['└── a//'])[0][1]
+        self.assertEqual(value, 'a//')
+        self.assertEqual(skip_reason(value, IGNORE), 'not-a-path')
+        with patch('context_claim_check.cli.read_lines', return_value=['└── a//']):
+            self.assertEqual(run_cli([CLEAN]), (0, 'all 0 claims found\n', ''))
+
+    def test_comments(self) -> None:
+        self.assertEqual([c[1] for c in claims(['├── one # comment', '└── two  description'])], ['one', 'two'])
+
+    def test_backticks(self) -> None:
+        self.assertEqual(claims(['└── `name.py`'])[0][1], 'name.py')
+
+    def test_nbsp(self) -> None:
+        self.assertEqual(claims(['└──\u00a0docs/', '\u00a0\u00a0\u00a0\u00a0└──\u00a0found.md'])[-1][1], 'docs/found.md')
+
+    def test_invalid_indentation(self) -> None:
+        self.assertEqual(len(claims(['└── a/', '  └── invalid'])), 1)
+
+    def test_too_deep(self) -> None:
+        self.assertEqual(len(claims(['└── a/', '        └── invalid'])), 1)
+
+
+class RulesTests(unittest.TestCase):
+    def test_url(self) -> None:
+        self.assertEqual(skip_reason('https://x/a.py', IGNORE), 'url')
+
+    def test_absolute(self) -> None:
+        self.assertEqual(skip_reason('/x/a.py', IGNORE), 'absolute')
+
+    def test_wildcard(self) -> None:
+        self.assertEqual(skip_reason('x/*.py', IGNORE), 'wildcard')
+
+    def test_placeholder(self) -> None:
+        self.assertEqual(skip_reason('x/{a}.py', IGNORE), 'placeholder')
+
+    def test_not_a_path(self) -> None:
+        self.assertEqual(skip_reason('x//a.py', IGNORE), 'not-a-path')
+
+    def test_build(self) -> None:
+        self.assertEqual(skip_reason('x/build/a.py', IGNORE), 'build')
+
+    def test_ignored(self) -> None:
+        self.assertEqual(skip_reason('ignored/a.py', IGNORE), 'ignored')
+
+    def test_first_match(self) -> None:
+        self.assertEqual(skip_reason('https://x/*.py', IGNORE), 'url')
+
+    def test_comments_blank_negations(self) -> None:
+        self.assertEqual(parse_gitignore(['', '# hi', '!foo']).names, [])
+
+    def test_trailing_slash(self) -> None:
+        self.assertTrue(parse_gitignore(['foo/']).matches('foo/a'))
+
+    def test_anchored(self) -> None:
+        rules = parse_gitignore(['/foo/bar'])
+        self.assertTrue(rules.matches('foo/bar/a'))
+        self.assertFalse(rules.matches('x/foo/bar'))
+
+    def test_name_pattern(self) -> None:
+        self.assertTrue(parse_gitignore(['*.tmp']).matches('x/a.tmp/z'))
+
+    def test_ignored_context_not_read(self) -> None:
+        with patch('context_claim_check.cli.read_lines', return_value=['AGENTS.md', 'CLAUDE.md']):
+            self.assertEqual(run_cli([DRIFT]), (0, 'no context files found\n', ''))
+
+    def test_build_context_not_read(self) -> None:
+        with patch('context_claim_check.cli.build_index', return_value=RepoIndex({'build/AGENTS.md'}, {'build'})):
+            self.assertEqual(run_cli([CLEAN]), (0, 'no context files found\n', ''))
+
+
+class MatchingTests(unittest.TestCase):
+    def test_exact(self) -> None:
+        self.assertTrue(is_found('src/main.py', INDEX))
+
+    def test_suffix(self) -> None:
+        self.assertTrue(is_found('routes/api.py', INDEX))
+
+    def test_folder_not_file(self) -> None:
+        self.assertFalse(is_found('src/main.py/', INDEX))
+
+    def test_case(self) -> None:
+        self.assertFalse(is_found('src/Main.py', INDEX))
+
+    def test_alternate(self) -> None:
+        self.assertTrue(found_with_alternate('label/src/main.py', 'src/main.py', INDEX))
